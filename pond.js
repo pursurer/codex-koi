@@ -55,17 +55,19 @@
     : 0.03 + 0.108 * (1 - sstep(0.3, BODY_END, s));
   const tailW = s => 0.028 + 0.165 * Math.pow(sstep(0.72, 1, s), 0.85);
   const hit = { kind: 0, across: 0, rs: 1, ra: 0 };
-  /* fin: an ellipse leaning back from a root on the body's edge */
-  function fin(s, a, rootS, angle, reach, width) {
-    const ra = halfW(rootS) * 0.85, ca = Math.cos(angle), sa = Math.sin(angle);
+  /* fin: an ellipse leaning back (by the angle whose cosine and sine are ca, sa) from a root on the body's edge, ra out from the spine */
+  function fin(s, a, rootS, ra, ca, sa, reach, width) {
     const ds = s - rootS, da = a - ra;
     const along = ds * ca + da * sa - reach, perp = -ds * sa + da * ca;
     if ((along / reach) ** 2 + (perp / width) ** 2 > 1) return false;
     hit.kind = 2; hit.rs = ds; hit.ra = da;
     return true;
   }
-  /* 1 body, 2 fin, 3 eye, 4 ridge, 5 barbel */
-  function classify(s, a, past, flare, ahead, lateral) {
+  /* where the two fins are rooted, and the lean of the second; the first leans by the koi's flare (see finLean) */
+  const ROOT1 = halfW(0.2) * 0.85, ROOT2 = halfW(0.47) * 0.85, COS2 = Math.cos(0.75), SIN2 = Math.sin(0.75);
+  const finLean = flare => 0.9 + 0.45 * (flare - 1);
+  /* 1 body, 2 fin, 3 eye, 4 ridge, 5 barbel; ca, sa: the cosine and sine of finLean(flare) */
+  function classify(s, a, past, flare, ca, sa, ahead, lateral) {
     hit.kind = 0; hit.across = 1; hit.rs = 1; hit.ra = 0;
     if (ahead > 0) {
       if (ahead < 0.05 && Math.abs(lateral - (0.042 + ahead * 0.75)) < 0.015) { hit.kind = 5; return true; }
@@ -81,7 +83,7 @@
       const tw = tailW(s) * flare;
       if (a <= tw && s <= 0.88 + 0.12 * (a / tw)) { hit.kind = 2; hit.rs = 1; hit.ra = (a / tw) * 0.8; return true; }
     }
-    return fin(s, a, 0.2, 0.9 + 0.45 * (flare - 1), 0.07 * flare, 0.038) || fin(s, a, 0.47, 0.75, 0.038, 0.019);
+    return fin(s, a, 0.2, ROOT1, ca, sa, 0.07 * flare, 0.038) || fin(s, a, 0.47, ROOT2, COS2, SIN2, 0.038, 0.019);
   }
 
   /* ── markings: kohaku (red saddles), sanke (plus black spots), tancho (red crown) ── */
@@ -157,12 +159,198 @@
   const STEP = 1 / 60;
 
   /*
-   * createPond({ canvas, palette, width?, height?, dpr?, dim?, reduce? })
+   * The graphics card as the brush. The pond still decides every cell itself,
+   * exactly as before: its tile, its glyph, their colours, the shadow on it,
+   * the water's own mark. What changes is who lays the paint. A frame was some
+   * five thousand canvas calls; here the cell arrays go up as small textures
+   * and one shader pass colours every pixel. It finds the pixel's cell (the
+   * edges come from the same sums, snapped to whole device pixels), lays down
+   * water, shadow and tile, and takes the glyph's coverage from an atlas that
+   * a 2D canvas drew, at the size, the sub-pixel place and the weight it would
+   * have drawn it with on the pond. The picture is then copied into the pond's
+   * own canvas, which stays an ordinary 2D canvas for the paw, the food and
+   * anyone who reads it.
+   *
+   * Painter(host) returns null where there is no WebGL 2 or the canvas is a
+   * stand-in; fit() returns false at a zoom whose cells never repeat on the
+   * pixel grid; paint() returns null once the context is lost. In each case
+   * the pond paints the cells itself, as it always did.
+   */
+  const GLYPHS = Array.from({ length: 94 }, (_, j) => 33 + j).concat(183, 176);
+  /*
+   * A browser draws a glyph heavier or lighter by the colour of the ink (white
+   * text comes out bolder than black), in a few steps. Which step a colour gets
+   * differs from one system to the next, so ask the browser: draw one glyph in
+   * each of 512 inks (three bits a channel, as fine as it tells them apart) and
+   * group the inks whose glyph comes out the same. Returns { of, inks }: the
+   * weight each of the 512 gets, and one ink of each weight.
+   */
+  let WEIGHTS = null;
+  function weights() {
+    if (WEIGHTS) return WEIGHTS;
+    const c = document.createElement("canvas");
+    c.width = c.height = 24;
+    const x = c.getContext("2d", { willReadFrequently: true }), of = new Uint8Array(512), seen = new Map(), inks = [];
+    x.font = `600 16px ${MONO}`; x.textAlign = "center"; x.textBaseline = "middle";
+    for (let j = 0; j < 512; j++) {
+      const ink = `rgb(${(j & 7) * 32 + 16},${((j >> 3) & 7) * 32 + 16},${(j >> 6) * 32 + 16})`;
+      x.clearRect(0, 0, 24, 24); x.fillStyle = ink; x.fillText("@", 12, 12);
+      const d = x.getImageData(0, 0, 24, 24).data;
+      let h = 0;
+      for (let i = 3; i < d.length; i += 4) h = (h * 31 + d[i]) | 0;
+      if (!seen.has(h)) { seen.set(h, inks.length); inks.push(ink); }
+      of[j] = seen.get(h);
+    }
+    return WEIGHTS = { of, inks };
+  }
+  const VERT = `#version 300 es
+void main() { gl_Position = vec4(vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0); }`;
+  const FRAG = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D; precision highp usampler2D;
+uniform vec2 size, cell;
+uniform ivec2 grid, phase, slot;
+uniform vec3 water, shadow, speck;
+uniform sampler2D colEdge, rowEdge, tile, tileA, ink, inkA, shade, markA, atlas;
+uniform usampler2D inkCode, markCode, weight;
+out vec4 o;
+/* the cell a pixel is in: a first guess from the pitch, put right by the snapped edges */
+int find(sampler2D edges, float p, float pitch, int n, out vec4 e) {
+  int j = clamp(int(floor((p + 0.5) / pitch)), 0, n - 1);
+  e = texelFetch(edges, ivec2(j, 0), 0);
+  if (p < e.x && j > 0) e = texelFetch(edges, ivec2(--j, 0), 0);
+  else if (p >= e.y && j < n - 1) e = texelFetch(edges, ivec2(++j, 0), 0);
+  return j;
+}
+void main() {
+  float x = floor(gl_FragCoord.x), y = floor(size.y - gl_FragCoord.y);
+  vec4 ex, ey;
+  int c = find(colEdge, x, cell.x, grid.x, ex), r = find(rowEdge, y, cell.y, grid.y, ey);
+  ivec2 at = ivec2(c, r);
+  vec3 col = water;
+  float s = texelFetch(shade, at, 0).r, t = texelFetch(tileA, at, 0).r, g = texelFetch(inkA, at, 0).r;
+  if (s > 0.0) col = mix(col, shadow, min(s, 1.0));
+  if (t > 0.0 && x >= ex.z && x < ex.w && y >= ey.z && y < ey.w) col = mix(col, texelFetch(tile, at, 0).bgr, min(t, 1.0));
+  uint code = 32u; vec3 paint = speck; float a = 0.0;
+  if (g > 0.0) { code = texelFetch(inkCode, at, 0).r; paint = texelFetch(ink, at, 0).bgr; a = g; }
+  else if (!(t > 0.0)) { a = texelFetch(markA, at, 0).r; code = texelFetch(markCode, at, 0).r; }
+  if (a > 0.0 && code != 32u) {
+    int k = code < 127u ? int(code) - 32 : code == 183u ? 95 : code == 176u ? 96 : 0;
+    ivec2 in_ = ivec2(int(x - floor(float(c) * cell.x)), int(y - floor(float(r) * cell.y)));
+    ivec3 q = ivec3(paint * 255.0 + 0.5) >> 5;
+    int ph = int(texelFetch(weight, ivec2(q.r + q.g * 8 + q.b * 64, 0), 0).r) * phase.x * phase.y + c % phase.x + (r % phase.y) * phase.x;
+    col = mix(col, paint, texelFetch(atlas, ivec2(k * slot.x + in_.x, ph * slot.y + in_.y), 0).a * min(a, 1.0));
+  }
+  o = vec4(col, 1.0);
+}`;
+  function Painter(host) {
+    if (typeof document === "undefined" || typeof HTMLCanvasElement === "undefined" || !(host instanceof HTMLCanvasElement)) return null;
+    const cv = document.createElement("canvas");
+    const gl = cv.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: "low-power" });
+    if (!gl) return null;
+    const shader = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, shader(gl.VERTEX_SHADER, VERT));
+    gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FRAG));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+    gl.useProgram(prog);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const U = name => gl.getUniformLocation(prog, name);
+    /* the kinds of texture: [internal format, format, type]. Each texture keeps its own unit, bound once. */
+    const KIND = {
+      rgb: [gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE], one: [gl.R32F, gl.RED, gl.FLOAT],
+      code: [gl.R16UI, gl.RED_INTEGER, gl.UNSIGNED_SHORT], four: [gl.RGBA32F, gl.RGBA, gl.FLOAT], byte: [gl.R8UI, gl.RED_INTEGER, gl.UNSIGNED_BYTE]
+    };
+    const CELLS = [["tile", "rgb"], ["tileA", "one"], ["ink", "rgb"], ["inkA", "one"], ["inkCode", "code"], ["shade", "one"], ["markA", "one"], ["markCode", "code"]];
+    const UNITS = [...CELLS.map(c => c[0]), "colEdge", "rowEdge", "atlas", "weight"];
+    UNITS.forEach((name, j) => gl.uniform1i(U(name), j));
+    const made = [];
+    const texture = (unit, w, h, kind) => {
+      if (made[unit]) gl.deleteTexture(made[unit]);
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, made[unit] = gl.createTexture());
+      for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+      for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+      if (kind) gl.texStorage2D(gl.TEXTURE_2D, 1, KIND[kind][0], w, h);
+    };
+    const fill = (unit, w, h, kind, data) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, KIND[kind][1], KIND[kind][2], data); };
+    const W = weights();
+    texture(11, 512, 1, "byte"); fill(11, 512, 1, "byte", W.of);
+    let ok = false, stale = true, G = null;
+    /* a web font that arrives later changes the glyphs: draw the atlas again */
+    document.fonts?.addEventListener?.("loadingdone", () => { stale = true; });
+
+    /* how many cells until the grid falls on the same fraction of a pixel again (1 at a whole zoom), or 0 if not within eight */
+    const period = v => { for (let n = 1; n <= 8; n++) if (Math.abs(n * v - Math.round(n * v)) < 1e-6) return n; return 0; };
+    /* for each column or row, in device pixels: where the cell starts and ends, then where its tile does */
+    const edges = (n, step, gap, dpr) => {
+      const e = new Float32Array(n * 4);
+      for (let j = 0; j < n; j++) e.set([Math.round(j * step * dpr), Math.round((j * step + step) * dpr), Math.round((j * step + gap) * dpr), Math.round((j * step + step - gap) * dpr)], j * 4);
+      return e;
+    };
+    /* g: { cols, rows, cw, ch, dpr, gap, font }, with the host canvas already at its size */
+    function fit(g) {
+      const px = period(g.cw * g.dpr), py = period(g.ch * g.dpr), most = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+      const sw = Math.ceil(g.cw * g.dpr) + 1, sh = Math.ceil(g.ch * g.dpr) + 1, n = GLYPHS.length + 1;
+      ok = false;
+      if (gl.isContextLost() || !px || !py || !host.width || !host.height || Math.max(host.width, host.height, n * sw, W.inks.length * px * py * sh, g.cols, g.rows) > most) return false;
+      cv.width = host.width; cv.height = host.height;
+      if (gl.drawingBufferWidth !== cv.width || gl.drawingBufferHeight !== cv.height) return false;
+      gl.viewport(0, 0, cv.width, cv.height);
+      /* the glyphs only change with their size or their place on the pixel grid, not with the window */
+      if (!G || G.cw !== g.cw || G.ch !== g.ch || G.dpr !== g.dpr || G.font !== g.font) stale = true;
+      G = { ...g, px, py, sw, sh, n };
+      CELLS.forEach(([, kind], j) => texture(j, g.cols, g.rows, kind));
+      texture(8, g.cols, 1, "four"); fill(8, g.cols, 1, "four", edges(g.cols, g.cw, g.gap, g.dpr));
+      texture(9, g.rows, 1, "four"); fill(9, g.rows, 1, "four", edges(g.rows, g.ch, g.gap, g.dpr));
+      gl.uniform2f(U("size"), cv.width, cv.height);
+      gl.uniform2f(U("cell"), g.cw * g.dpr, g.ch * g.dpr);
+      gl.uniform2i(U("grid"), g.cols, g.rows);
+      gl.uniform2i(U("phase"), px, py);
+      gl.uniform2i(U("slot"), sw, sh);
+      return ok = true;
+    }
+    /* Every glyph once for each weight and each place a cell can fall on the pixel grid, drawn by the 2D canvas just as the pond would draw it there. */
+    function drawAtlas() {
+      const { cw, ch, dpr, px, py, sw, sh, n } = G, a = document.createElement("canvas");
+      a.width = n * sw; a.height = W.inks.length * px * py * sh;
+      const c = a.getContext("2d"), frac = v => v - Math.floor(v);
+      c.font = G.font; c.textAlign = "center"; c.textBaseline = "middle";
+      W.inks.forEach((ink, w) => { for (let v = 0; v < py; v++) for (let u = 0; u < px; u++) GLYPHS.forEach((code, j) => {
+        const x = (j + 1) * sw, y = ((w * py + v) * px + u) * sh;
+        c.fillStyle = ink;
+        c.save();
+        c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); c.rect(x, y, sw, sh); c.clip();
+        c.setTransform(dpr, 0, 0, dpr, 0, 0);
+        c.fillText(String.fromCharCode(code), (x + frac(u * cw * dpr)) / dpr + cw / 2, (y + frac(v * ch * dpr)) / dpr + ch / 2);
+        c.restore();
+      }); });
+      texture(10);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a);
+      stale = false;
+    }
+    const rgb3 = (name, n) => gl.uniform3f(U(name), (n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255);
+    /* cells: the pond's arrays in the order of CELLS (colours as bytes); water, shadow and speck as packed colours. Returns the canvas holding the picture. */
+    function paint(cells, water, shadow, speck) {
+      if (!ok || gl.isContextLost()) return null;
+      if (stale) drawAtlas();
+      CELLS.forEach(([, kind], j) => fill(j, G.cols, G.rows, kind, cells[j]));
+      rgb3("water", water); rgb3("shadow", shadow); rgb3("speck", speck);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      return cv;
+    }
+    return { fit, paint, get ready() { return ok && !gl.isContextLost(); } };
+  }
+
+  /*
+   * createPond({ canvas, palette, width?, height?, dpr?, dim?, reduce?, most?, gpu? })
    * palette() returns the colours: { water, ink, accent, koiLight, koiDark, dark }
    * dim() returns the title's box in canvas pixels, or null: the koi fade under it, and the letters take on their colour.
+   * gpu: false keeps the graphics card out of it (see Painter); the picture is the same either way.
    */
   function createPond(opts) {
     const canvas = opts.canvas, ctx = canvas.getContext("2d");
+    const brush = opts.gpu === false ? null : Painter(canvas);
     const reduce = !!opts.reduce;
     const MOST = Math.max(3, Math.round(opts.most || VARIETY.length));
     const N = 10, RAMP = " .:-=+*#%@", SUB = [0.25, 0.25, 0.75, 0.25, 0.25, 0.75, 0.75, 0.75];
@@ -170,6 +358,8 @@
     let t = 0, simT = 0, paused = false;
     let P = null;
     let tileRGB, tileA, glyphRGB, glyphA, glyphCode, shade, wake, wakeTmp, tintRGB, tintA;
+    /* for the painter: the water's mark on each cell, and the arrays it takes, in its order */
+    let markA, markCode, cells, painted = false;
     const touched = [];
     let fish = [];
     const paws = [], rings = [], drops = [], food = [], bubbles = [];
@@ -208,6 +398,8 @@
       glyphCode = new Uint16Array(n); shade = new Float32Array(n); wake = new Float32Array(n); wakeTmp = new Float32Array(n);
       tintRGB = new Uint32Array(n); tintA = new Float32Array(n);
       touched.length = 0;
+      painted = !!brush && brush.fit({ cols, rows, cw, ch, dpr, gap: cw * 0.05, font: `600 ${Math.round(ch * 0.74)}px ${MONO}` });
+      if (painted) { markA = new Float32Array(n); markCode = new Uint16Array(n); cells = [new Uint8Array(tileRGB.buffer), tileA, new Uint8Array(glyphRGB.buffer), glyphA, glyphCode, shade, markA, markCode]; }
     }
     const count = () => Math.round(room(vw, vh, MOST));
     const headX = f => f.nx * vw, headY = f => f.ny * vh;
@@ -334,23 +526,34 @@
 
     /* ── rasterising one koi into the cell buffers ── */
     const spine = new Float32Array(N * 2), arc = new Float32Array(N);
+    /* what sample() needs of the koi in hand, worked out once a koi instead of once a cell: each segment's start, vector, length squared and length, and each side's fin lean */
+    const AX = new Float64Array(N - 1), AY = new Float64Array(N - 1), SX = new Float64Array(N - 1), SY = new Float64Array(N - 1), LEN2 = new Float64Array(N - 1), LEN = new Float64Array(N - 1);
+    let cosL = 1, sinL = 0, cosR = 1, sinR = 0;
+    function pose(flareL, flareR) {
+      for (let n = 0; n < N - 1; n++) {
+        const ax = spine[n * 2], ay = spine[n * 2 + 1], sx = spine[n * 2 + 2] - ax, sy = spine[n * 2 + 3] - ay, len2 = sx * sx + sy * sy || 1;
+        AX[n] = ax; AY[n] = ay; SX[n] = sx; SY[n] = sy; LEN2[n] = len2; LEN[n] = Math.sqrt(len2);
+      }
+      cosL = Math.cos(finLean(flareL)); sinL = Math.sin(finLean(flareL)); cosR = Math.cos(finLean(flareR)); sinR = Math.sin(finLean(flareR));
+    }
     let arcTotal = 1, S = 0, V = 0, D = 0, TX = 1, TY = 0, SEG = 0;
     function sample(px, py, L, flareL, flareR, from = 0, to = N - 2) {
-      let best = Infinity, bs = 0, sign = 1, past = 0, ahead = 0, lateral = 0;
-      for (let n = from; n <= to; n++) {
-        const ax = spine[n * 2], ay = spine[n * 2 + 1], sx = spine[n * 2 + 2] - ax, sy = spine[n * 2 + 3] - ay;
-        const len2 = sx * sx + sy * sy || 1, raw = ((px - ax) * sx + (py - ay) * sy) / len2, u = clamp(raw, 0, 1);
-        const d2 = (px - ax - sx * u) ** 2 + (py - ay - sy * u) ** 2;
-        if (d2 < best) {
-          const len = Math.sqrt(len2), cross = sx * (py - ay) - sy * (px - ax);
-          best = d2; bs = (arc[n] + u * len) / arcTotal; sign = cross >= 0 ? 1 : -1;
-          past = n === N - 2 ? Math.max(0, raw - 1) * len : 0;
-          ahead = n === 0 ? Math.max(0, -raw) * len : 0;
-          lateral = Math.abs(cross) / len; TX = sx / len; TY = sy / len; SEG = n;
-        }
+      let best = Infinity, n = 0, u = 0, dot = 0;
+      for (let j = from; j <= to; j++) {
+        const dx = px - AX[j], dy = py - AY[j], sx = SX[j], sy = SY[j], d = dx * sx + dy * sy;
+        /* how far along the segment the nearest point is: only a point between the two ends needs the division */
+        const w = d <= 0 ? 0 : d >= LEN2[j] ? 1 : d / LEN2[j];
+        const d2 = (dx - sx * w) ** 2 + (dy - sy * w) ** 2;
+        if (d2 < best) { best = d2; n = j; u = w; dot = d; }
       }
-      D = Math.sqrt(best); S = bs; V = D * sign;
-      return classify(bs, D / L, past / L, sign > 0 ? flareL : flareR, ahead / L, lateral / L);
+      const sx = SX[n], sy = SY[n], len = LEN[n], raw = dot / LEN2[n], cross = sx * (py - AY[n]) - sy * (px - AX[n]);
+      const sign = cross >= 0 ? 1 : -1;
+      const past = n === N - 2 ? Math.max(0, raw - 1) * len : 0, ahead = n === 0 ? Math.max(0, -raw) * len : 0;
+      TX = sx / len; TY = sy / len; SEG = n;
+      D = Math.sqrt(best); S = (arc[n] + u * len) / arcTotal; V = D * sign;
+      return sign > 0
+        ? classify(S, D / L, past / L, flareL, cosL, sinL, ahead / L, Math.abs(cross) / len / L)
+        : classify(S, D / L, past / L, flareR, cosR, sinR, ahead / L, Math.abs(cross) / len / L);
     }
     const lineGlyph = (dx, dy) => { const d = Math.hypot(dx, dy) || 1; return Math.abs(dy) < 0.38 * d ? "-" : Math.abs(dx) < 0.38 * d ? "|" : dx * dy > 0 ? "\\" : "/"; };
 
@@ -370,6 +573,7 @@
       arcTotal = arc[N - 1] || 1;
       const bank = clamp(f.turn * 0.5, -0.3, 0.3), scull = 0.15 * (1 - f.beat) * Math.sin(f.phase * 0.5);
       const flareL = 1 + scull - bank, flareR = 1 - scull + bank;
+      pose(flareL, flareR);
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (let n = 0; n < N; n++) { x0 = Math.min(x0, spine[n * 2]); x1 = Math.max(x1, spine[n * 2]); y0 = Math.min(y0, spine[n * 2 + 1]); y1 = Math.max(y1, spine[n * 2 + 1]); }
       const reach = L * 0.27;
@@ -771,6 +975,49 @@
       for (const f of order) rasterize(f, dimAt);
       rasterDrops();
 
+      const picture = painted ? brushed() : null;
+      if (picture) {
+        /* the painter's picture, pixel for pixel, then the state the food and the paw draw in */
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = 1;
+        ctx.drawImage(picture, 0, 0);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+      } else byHand();
+      drawFood();
+      for (const p of paws) drawPaw(p);
+      ctx.globalAlpha = 1;
+    }
+
+    /* The water's own mark on an open cell: a ring, a wake, the caustic net or a spark. Returns how strong it is (0 for none); the glyph is left in MARK. */
+    let MARK = "";
+    function mark(i, c, r, x, y) {
+      if (rings.length) { const g = ringAt(x, y); if (g) { MARK = g.g; return g.a; } }
+      const w = wake[i];
+      if (w > 0.03) { MARK = w > 0.25 ? ":" : "·"; return Math.min(0.5, w * 1.2); }
+      /* the caustic net on open water, as faint strokes that drift and fold */
+      const cl = caus(x, y);
+      if (cl > 0.8) { MARK = cl > 0.94 ? "~" : cl > 0.87 ? "-" : "·"; return (cl - 0.8) * 1.3; }
+      const h = h2(c, r);
+      if (h < 0.022) { MARK = "·"; return 0.1 + 0.12 * (0.5 + 0.5 * Math.sin(t * 0.9 + h * 900)); }
+      return 0;
+    }
+
+    /* The cells handed to the painter: the water's marks go into arrays, where the other way draws them straight onto the canvas. */
+    function brushed() {
+      for (let r = 0, i = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++, i++) {
+          const a = tileA[i] > 0 || glyphA[i] > 0 ? 0 : mark(i, c, r, c * cw + cw / 2, r * ch + ch / 2);
+          markA[i] = a;
+          if (a > 0) markCode[i] = MARK.charCodeAt(0);
+        }
+      }
+      return brush.paint(cells, pack(P.water), P.dark ? 0 : pack(mul(P.water, 0.55)), pack(P.dot));
+    }
+
+    /* The cells painted by the pond itself, one canvas call each. */
+    function byHand() {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.globalAlpha = 1;
       ctx.fillStyle = css(pack(P.water));
@@ -780,7 +1027,7 @@
       ctx.textBaseline = "middle";
       const dot = css(pack(P.dot)), shadeFill = P.dark ? "#000" : css(pack(mul(P.water, 0.55)));
       /* cell edges land on whole device pixels, so tiles stay crisp at any zoom */
-      const snap = v => Math.round(v * dpr) / dpr, gap = cw * 0.05, spark = 0.022;
+      const snap = v => Math.round(v * dpr) / dpr, gap = cw * 0.05;
       /*
        * Every rectangle first, then every glyph. Each glyph stays inside its own cell, so the picture is the
        * same as drawing cell by cell, but the GPU gets a few long runs of one kind instead of thousands of switches.
@@ -803,14 +1050,8 @@
         for (let c = 0; c < cols; c++) {
           const i = r * cols + c, x = c * cw + cw / 2, y = r * ch + ch / 2;
           if (tileA[i] > 0 || glyphA[i] > 0) continue;
-          if (rings.length) { const g = ringAt(x, y); if (g) { ctx.globalAlpha = g.a; ctx.fillText(g.g, x, y); continue; } }
-          const w = wake[i];
-          if (w > 0.03) { ctx.globalAlpha = Math.min(0.5, w * 1.2); ctx.fillText(w > 0.25 ? ":" : "·", x, y); continue; }
-          /* the caustic net on open water, as faint strokes that drift and fold */
-          const cl = caus(x, y);
-          if (cl > 0.8) { ctx.globalAlpha = (cl - 0.8) * 1.3; ctx.fillText(cl > 0.94 ? "~" : cl > 0.87 ? "-" : "·", x, y); continue; }
-          const h = h2(c, r);
-          if (h < spark) { ctx.globalAlpha = 0.1 + 0.12 * (0.5 + 0.5 * Math.sin(t * 0.9 + h * 900)); ctx.fillText("·", x, y); }
+          const a = mark(i, c, r, x, y);
+          if (a > 0) { ctx.globalAlpha = a; ctx.fillText(MARK, x, y); }
         }
       }
       fill = -1;
@@ -819,9 +1060,6 @@
         if (glyphRGB[i] !== fill) { fill = glyphRGB[i]; ctx.fillStyle = css(fill); }
         ctx.globalAlpha = glyphA[i]; ctx.fillText(String.fromCharCode(glyphCode[i]), (i % cols) * cw + cw / 2, ((i / cols) | 0) * ch + ch / 2);
       }
-      drawFood();
-      for (const p of paws) drawPaw(p);
-      ctx.globalAlpha = 1;
     }
 
     /* From scratch: the shoal, then a few seconds of swimming so it starts in natural curves. */
@@ -848,13 +1086,20 @@
     }
 
     /*
-     * Live mode: one animation frame. The pond moves at the display's rate and
-     * draws a frame at most every 12 ms: a 60 Hz screen gets every frame, a
-     * 120 Hz screen every other one. A slow machine simply gets fewer frames
-     * from the browser; the time a draw call takes is no guide, as it includes
-     * waiting for the GPU to finish the frame before.
+     * Live mode: one animation frame. The pond moves at the display's rate.
+     * While something is happening (a paw, food, a koi darting off or coming
+     * back to look) it draws a frame at most every 12 ms: a 60 Hz screen gets
+     * every frame, a 120 Hz screen every other one. Left alone the koi only
+     * drift, a character cell changes a few times a second, and a frame every
+     * 30 ms shows the same pond for half the work: a new tab stays open far
+     * longer than anyone plays with it. A slow machine simply gets fewer
+     * frames from the browser; the time a draw call takes is no guide, as it
+     * includes waiting for the GPU to finish the frame before.
      */
-    let last = 0, drawn = 0, running = false, dirty = true;
+    const BUSY = 12, CALM = 30, SETTLE = 2000;
+    let last = 0, drawn = 0, stirred = -SETTLE, running = false, dirty = true;
+    const lively = () => paws.length > 0 || drops.length > 0 || rings.length > 0 || food.length > 0 || bubbles.length > 0 ||
+      fish.some(f => f.seen > 0 && (f.flee > 0.02 || f.kick > 0.02 || (t > f.seekFrom && t < f.seekUntil)));
     function frame(now) {
       if (!running) return;
       requestAnimationFrame(frame);
@@ -863,7 +1108,9 @@
       const moving = !paused && !reduce;
       if (moving && dt > 0) advance(dt);
       if (!moving && !dirty) return;
-      if (now - drawn < 12 && !dirty) return;
+      /* full rate for two seconds after the last of it, so the water has settled before the pond slows */
+      if (lively()) stirred = now;
+      if (now - drawn < (now - stirred < SETTLE ? BUSY : CALM) && !dirty) return;
       dirty = false;
       drawn = now;
       render();
@@ -887,6 +1134,8 @@
       pause(v) { paused = v === undefined ? !paused : !!v; dirty = true; return paused; },
       get paused() { return paused; },
       get time() { return t; },
+      /* whether the graphics card is painting the cells */
+      get gpu() { return painted && brush.ready; },
       /* for tests: the koi and the food */
       get fish() { return fish; },
       get food() { return food; },
